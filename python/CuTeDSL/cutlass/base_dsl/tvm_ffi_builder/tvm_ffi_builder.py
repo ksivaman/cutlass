@@ -615,6 +615,15 @@ class TVMFFIBuilder(MLIRBuilder):
                     else:
                         # expected_shape[index] is a spec.Var, use loaded_shape[index]
                         expected_stride = self.mul(loaded_shape[index], expected_stride)
+
+        # Empty tensors (any dim == 0) are vacuously contiguous: there are no
+        # elements to lay out, the kernel makes no loads, and PyTorch
+        # normalizes strides of 0-sized dims to 1 — which would otherwise
+        # spuriously fail the per-dim stride checks above on dims whose own
+        # extent is > 1 (e.g. shape=(M, 0) yields stride=(1, 1) regardless
+        # of M). Short-circuit to True in that case.
+        for s in loaded_shape:
+            cond = self.or_(cond, self.equal(s, self.i64(0)))
         return cond
 
     def get_or_create_set_raised_from_cstr_parts(self, num_parts: int) -> str:
@@ -1728,12 +1737,38 @@ class TVMFFIFunctionBuilder(TVMFFIBuilder):
             )
 
         if param.strides is not None:
+            # Pre-compute a "tensor has no elements" predicate (true if any
+            # shape[i] == 0). When the tensor is empty, no memory is ever
+            # accessed by the kernel, so the stride values are irrelevant.
+            # PyTorch (and many other frontends) also normalize the stride of
+            # a 0-sized dim to 1 instead of computing it from neighbouring
+            # extents, which can poison the stride values of *other* dims
+            # whose own extent is > 1 (e.g. shape=(M, 0) yields
+            # stride=(1, 1) regardless of M, failing divisibility on
+            # stride[0]). Skip stride checks entirely in that case.
+            tensor_is_empty: Optional[ir.Value] = None
+            with ir.InsertionPoint(current_block):
+                for s in load_shapes:
+                    dim_is_zero = self.equal(s, self.i64(0))
+                    tensor_is_empty = (
+                        dim_is_zero
+                        if tensor_is_empty is None
+                        else self.or_(tensor_is_empty, dim_is_zero)
+                    )
             for index in range(expected_ndim):
-                # if shape[index] == 1 then, stride value constraint does not matter
-                # this is specifically to avoid some corner cases where pytorch normalizes
-                # stride value to 1 when shape[index] == 1
+                # Skip the per-dim stride value constraint when:
+                #   - shape[index] == 1: pytorch normalizes stride to 1, so
+                #     its actual value carries no information.
+                #   - the tensor has no elements (handled by tensor_is_empty
+                #     computed above): same reasoning, plus the kernel makes
+                #     no loads and the stride is unobservable.
                 with ir.InsertionPoint(current_block):
-                    skip_check_predicate = self.equal(load_shapes[index], self.i64(1))
+                    shape_is_one = self.equal(load_shapes[index], self.i64(1))
+                    skip_check_predicate = (
+                        shape_is_one
+                        if tensor_is_empty is None
+                        else self.or_(shape_is_one, tensor_is_empty)
+                    )
                 current_block = self.set_or_check_matched_var_binding_from_shape(
                     current_block,
                     param.strides[index],
